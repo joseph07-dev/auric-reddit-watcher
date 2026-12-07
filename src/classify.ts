@@ -69,7 +69,7 @@ const TOOL_SCHEMA = {
 // sometimes preceded by a stray brace. A greedy /\{[\s\S]*\}/ spans from the
 // first brace to the last and captures that garbage, so instead scan every
 // candidate start and keep the last one that actually parses with a verdict.
-function extractJsonObject(text: string): ClassificationResult {
+export function extractJsonObject(text: string): ClassificationResult {
   const candidates: ClassificationResult[] = [];
 
   for (let i = 0; i < text.length; i++) {

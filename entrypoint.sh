@@ -28,6 +28,18 @@ echo "Xvfb ready on $DISPLAY ($SCREEN)"
 # x11vnc is bound to the container port only; compose publishes it on
 # 127.0.0.1 so it is reachable exclusively through an SSH tunnel.
 if [ "${VNC_ENABLE:-true}" = "true" ]; then
+  # Unauthenticated VNC hands anyone with local access to the host a logged-in
+  # Reddit session. Warn by default so today's login flow keeps working; set
+  # VNC_REQUIRE_PASSWORD=true to refuse to start without one.
+  if [ -z "${VNC_PASSWORD:-}" ]; then
+    echo "WARNING: VNC is enabled with no password. Anyone who can reach"
+    echo "         127.0.0.1:5900 controls a logged-in Reddit session."
+    echo "         Set VNC_PASSWORD in .env (or VNC_REQUIRE_PASSWORD=false to silence)."
+    if [ "${VNC_REQUIRE_PASSWORD:-false}" = "true" ]; then
+      echo "ERROR: VNC_REQUIRE_PASSWORD=true and VNC_PASSWORD is empty."
+      exit 1
+    fi
+  fi
   if [ -n "${VNC_PASSWORD:-}" ]; then
     x11vnc -display "$DISPLAY" -forever -shared -rfbport 5900 -passwd "$VNC_PASSWORD" -quiet -bg
   else

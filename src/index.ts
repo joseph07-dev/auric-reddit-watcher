@@ -1,8 +1,9 @@
-import { config } from "./config";
+import { config, validateConfig } from "./config";
 import { fetchNewPosts, ensureLoggedIn, closeBrowser } from "./reddit";
 import { classifyPost } from "./classify";
-import { notifyLead } from "./discord";
+import { notifyLead, notifySystem } from "./discord";
 import { initDb, hasSeen, markSeen, isPrimed, markPrimed, upsertLead } from "./db";
+import { preflight } from "./preflight";
 
 function log(message: string): void {
   console.log(`[${new Date().toISOString()}] ${message}`);
@@ -71,6 +72,69 @@ async function pollSubreddit(subreddit: string): Promise<void> {
 // so the first pass covers the whole list, then each falls into its own cadence.
 const nextDueAt = new Map<string, number>();
 
+// --- failure-path health tracking ---
+// The service runs `while (true)` and swallows every error, so without this a
+// total outage (expired Reddit session, dead gateway, deleted webhook) leaves
+// a green container logging failures forever that nobody hears about. All of
+// this is inert while polls keep succeeding.
+const health = {
+  // Seeded at startup: the first pass legitimately takes a while, and must not
+  // look like a stall.
+  lastSuccessAt: Date.now(),
+  consecutiveFailures: 0,
+  lastSystemAlertAt: 0,
+};
+
+function recordSuccess(): void {
+  health.lastSuccessAt = Date.now();
+  health.consecutiveFailures = 0;
+}
+
+function recordFailure(): void {
+  health.consecutiveFailures++;
+}
+
+function systemAlertDue(): boolean {
+  return Date.now() - health.lastSystemAlertAt >= config.systemAlertCooldownMinutes * 60_000;
+}
+
+// Checked once per scheduler tick. Returns nothing; alerts and the optional
+// exit are the only side effects.
+async function checkHealth(): Promise<void> {
+  const now = Date.now();
+  const silentForHours = (now - health.lastSuccessAt) / 3_600_000;
+
+  // Exit is evaluated independently of the alert thresholds, so
+  // STALL_EXIT_AFTER_HOURS means exactly what it says even when it is set
+  // lower than STALL_ALERT_HOURS.
+  if (config.stallExitAfterHours > 0 && silentForHours > config.stallExitAfterHours) {
+    const msg =
+      `No successful poll for ${silentForHours.toFixed(1)}h ` +
+      `(limit ${config.stallExitAfterHours}h). Exiting so the container can restart.`;
+    log(msg);
+    await notifySystem(msg);
+    await closeBrowser();
+    process.exit(1);
+  }
+
+  const stalled = silentForHours > config.stallAlertHours;
+  const failing = health.consecutiveFailures >= config.consecutiveFailureLimit;
+  if (!stalled && !failing) return;
+
+  if (!systemAlertDue()) return;
+
+  const reason = stalled
+    ? `No successful poll for ${silentForHours.toFixed(1)}h ` +
+      `(alert threshold ${config.stallAlertHours}h). Last log lines above show the cause; ` +
+      `if every listing redirects to /login, the Reddit session has expired.`
+    : `${health.consecutiveFailures} consecutive failed polls ` +
+      `(threshold ${config.consecutiveFailureLimit}).`;
+
+  health.lastSystemAlertAt = now;
+  await notifySystem(reason);
+  log(`ALERT sent: ${reason}`);
+}
+
 async function pollDue(): Promise<void> {
   const now = Date.now();
   for (const { name, intervalHours } of config.subreddits) {
@@ -78,18 +142,27 @@ async function pollDue(): Promise<void> {
 
     try {
       await pollSubreddit(name);
+      recordSuccess();
+      // Scheduled from completion, not from when it came due, so a slow poll
+      // cannot make a subreddit immediately due again.
+      nextDueAt.set(name, Date.now() + intervalHours * 3_600_000);
     } catch (err) {
+      recordFailure();
       log(`Error polling r/${name}: ${(err as Error).message}`);
+      // Retry soon rather than losing the whole interval. Previously this
+      // rescheduled outside the catch, so one transient blip cost a full
+      // 6-12h and made a recoverable outage look permanent.
+      nextDueAt.set(name, Date.now() + config.retryOnErrorMinutes * 60_000);
     }
-    // Scheduled from completion, not from when it came due, so a slow poll
-    // cannot make a subreddit immediately due again.
-    nextDueAt.set(name, Date.now() + intervalHours * 3_600_000);
     await sleep(1000);
   }
 }
 
 async function main(): Promise<void> {
-  await initDb();
+  // One message listing every config problem, instead of the import graph
+  // throwing on whichever required() it reached first.
+  validateConfig();
+
   const byInterval = new Map<number, string[]>();
   for (const { name, intervalHours } of config.subreddits) {
     byInterval.set(intervalHours, [...(byInterval.get(intervalHours) ?? []), name]);
@@ -99,11 +172,16 @@ async function main(): Promise<void> {
     log(`  every ${hours}h: ${byInterval.get(hours)!.join(", ")}`);
   }
 
+  // Report the state of every external dependency before doing any work.
+  await preflight();
+  await initDb();
+
   // Blocks until the browser profile holds a Reddit session. Without one every
   // listing request is answered with a redirect to the login page.
   await ensureLoggedIn();
   while (true) {
     await pollDue();
+    await checkHealth();
     await sleep(config.schedulerTickSeconds * 1000);
   }
 }

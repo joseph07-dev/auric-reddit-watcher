@@ -2,9 +2,13 @@ import "dotenv/config";
 import fs from "node:fs";
 import path from "node:path";
 
+// Checked by validateConfig() at startup rather than at import time. Reading
+// these at module load meant `npm run login` — which needs neither a database
+// nor a webhook — died with "Missing required env var: DATABASE_URL" before it
+// could open a browser.
 function required(name: string): string {
   const value = process.env[name];
-  if (!value) {
+  if (!value || value.trim() === "") {
     throw new Error(`Missing required env var: ${name}`);
   }
   return value;
@@ -26,6 +30,21 @@ function bool(name: string, fallback: boolean): boolean {
 export interface WatchedSubreddit {
   name: string;
   intervalHours: number;
+}
+
+type RedditListing = "new" | "hot" | "top";
+export const LISTINGS: readonly RedditListing[] = ["new", "hot", "top"];
+export const TOP_TIMES = ["hour", "day", "week", "month", "year", "all"] as const;
+
+// Reject an out-of-range env value at startup instead of shipping it into a
+// URL, where it becomes a 404 that only shows up hours later in the logs.
+export function validated<T extends string>(name: string, value: T, allowed: readonly T[]): T {
+  if (!allowed.includes(value)) {
+    throw new Error(
+      `Invalid ${name}=${JSON.stringify(value)}. Expected one of: ${allowed.join(", ")}`
+    );
+  }
+  return value;
 }
 
 // Entries may be a bare string (inherits defaultIntervalHours) or an object
@@ -77,17 +96,34 @@ export const config = {
     // The gateway maps this bearer token to a project profile in projects.yml.
     token: optional("LLM_TOKEN", "auric"),
   },
-  discordWebhookUrl: required("DISCORD_WEBHOOK_URL"),
+  // Resolved on access, not at import: validateConfig() is what reports these
+  // as missing, with every problem at once, instead of the module graph
+  // exploding on the first line of the first import.
+  get discordWebhookUrl(): string {
+    return required("DISCORD_WEBHOOK_URL");
+  },
   // Neon Postgres connection string — holds dedup state and the leads table.
-  databaseUrl: required("DATABASE_URL"),
+  get databaseUrl(): string {
+    return required("DATABASE_URL");
+  },
   // How often the scheduler wakes to see which subreddits are due. This is not
   // the poll rate — each subreddit has its own intervalHours.
   schedulerTickSeconds: Number(process.env.SCHEDULER_TICK_SECONDS ?? 60),
   postsPerPoll: Number(process.env.POSTS_PER_POLL ?? 25),
   // Which listing to poll: "new" (default), "hot", or "top".
   // "top" is scoped by redditTopTime (hour/day/week/month/year/all).
-  redditListing: (process.env.REDDIT_LISTING ?? "new") as "new" | "hot" | "top",
-  redditTopTime: process.env.REDDIT_TOP_TIME ?? "day",
+  // Validated by validateConfig(): this value is interpolated straight into a
+  // URL, so a typo used to become a silently broken (or malicious) endpoint.
+  redditListing: validated(
+    "REDDIT_LISTING",
+    (process.env.REDDIT_LISTING ?? "new") as RedditListing,
+    LISTINGS
+  ),
+  redditTopTime: validated(
+    "REDDIT_TOP_TIME",
+    process.env.REDDIT_TOP_TIME ?? "day",
+    TOP_TIMES
+  ),
   // Empty means "let the gateway rank the project's models". Setting one
   // pins that model first and leaves the project list as its fallbacks.
   classifierModel: optional("CLASSIFIER_MODEL", ""),
@@ -95,5 +131,58 @@ export const config = {
   // Reasoning models emit chain-of-thought before the verdict; 300 truncated
   // them mid-thought and roughly a third of posts came back unparsable.
   classifyMaxTokens: Number(process.env.CLASSIFY_MAX_TOKENS ?? 1500),
+
+  // --- failure-path safety nets ---
+  // A poll that throws retries soon instead of eating a full intervalHours
+  // (6-12h). Healthy polls are unaffected: this only runs from the catch.
+  retryOnErrorMinutes: Number(process.env.RETRY_ON_ERROR_MINUTES ?? 5),
+  // No successful poll within this window => one "watcher is stalled" alert.
+  stallAlertHours: Number(process.env.STALL_ALERT_HOURS ?? 12),
+  // N consecutive failed polls => one "watcher is failing" alert.
+  consecutiveFailureLimit: Number(process.env.CONSECUTIVE_FAILURE_LIMIT ?? 10),
+  // System alerts are rate-limited so a broken webhook cannot spam the channel.
+  systemAlertCooldownMinutes: Number(process.env.SYSTEM_ALERT_COOLDOWN_MINUTES ?? 360),
+  // 0 = disabled (default). When set, a stalled watcher exits so Docker's
+  // `restart: unless-stopped` gets a chance to recover it. Off by default
+  // because restarting cannot fix a bad env var, and would just loop.
+  stallExitAfterHours: Number(process.env.STALL_EXIT_AFTER_HOURS ?? 0),
+
+  db: {
+    // Defaults to today's behaviour (false). Set to true to verify the Neon
+    // certificate chain instead of accepting it blind; only flip this after a
+    // live `SELECT 1` succeeds against your own DATABASE_URL.
+    rejectUnauthorized: bool("DB_SSL_REJECT_UNAUTHORIZED", false),
+  },
+
   subreddits: watchedSubreddits,
 };
+
+// Fail startup with every configuration problem in one message rather than
+// one at a time. Called from main() — not at import — so helpers that need
+// neither the database nor the webhook (npm run login) still run.
+export function validateConfig(): void {
+  const missing = ["DATABASE_URL", "DISCORD_WEBHOOK_URL"].filter(
+    (name) => !process.env[name] || process.env[name]!.trim() === ""
+  );
+  if (missing.length > 0) {
+    throw new Error(
+      `Missing required env var${missing.length > 1 ? "s" : ""}: ${missing.join(", ")}. ` +
+        `Copy .env.example to .env and fill these in.`
+    );
+  }
+
+  const problems: string[] = [];
+  for (const [name, raw] of [
+    ["postsPerPoll", config.postsPerPoll],
+    ["schedulerTickSeconds", config.schedulerTickSeconds],
+    ["retryOnErrorMinutes", config.retryOnErrorMinutes],
+    ["stallAlertHours", config.stallAlertHours],
+    ["consecutiveFailureLimit", config.consecutiveFailureLimit],
+    ["systemAlertCooldownMinutes", config.systemAlertCooldownMinutes],
+  ] as Array<[string, number]>) {
+    if (!Number.isFinite(raw) || raw <= 0) problems.push(`${name}=${raw} (must be > 0)`);
+  }
+  if (problems.length > 0) {
+    throw new Error(`Invalid numeric config: ${problems.join(", ")}`);
+  }
+}
