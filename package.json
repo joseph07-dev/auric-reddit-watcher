@@ -9,7 +9,7 @@
     "dev": "tsx src/index.ts",
     "login": "node dist/login.js",
     "typecheck": "tsc -p tsconfig.test.json",
-    "test": "node --import=tsx --test test/classify.test.ts test/config.test.ts"
+    "test": "node --import=tsx --test test/classify.test.ts test/config.test.ts test/limits.test.ts"
   },
   "dependencies": {
     "dotenv": "^16.4.5",

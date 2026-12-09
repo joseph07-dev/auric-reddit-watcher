@@ -112,7 +112,14 @@ export function extractJsonObject(text: string): ClassificationResult {
   return { worthy: verdict.worthy, reason: verdict.reason ?? "(no reason given)" };
 }
 
-export async function classifyPost(post: RedditPost): Promise<ClassificationResult> {
+function log(message: string): void {
+  console.log(`[${new Date().toISOString()}] ${message}`);
+}
+
+// One attempt against one model — or against the endpoint's own choice when
+// `model` is empty (the llm-gateway mode). Throws on any failure; the caller
+// decides whether another model is worth trying.
+async function classifyOnce(post: RedditPost, model: string): Promise<ClassificationResult> {
   const userContent = `Subreddit: r/${post.subreddit}
 Title: ${post.title}
 Body: ${post.selftext?.slice(0, 2000) || "(no body / link post)"}`;
@@ -127,14 +134,12 @@ Body: ${post.selftext?.slice(0, 2000) || "(no body / link post)"}`;
     res = await fetch(`${config.llm.baseUrl}/chat/completions`, {
       method: "POST",
       headers: {
-        // llm-gateway maps this token to the "auric" project in projects.yml,
-        // which owns the model priority list and the shared NVIDIA key pool.
         Authorization: `Bearer ${config.llm.token}`,
         "content-type": "application/json",
       },
       signal: controller.signal,
       body: JSON.stringify({
-        ...(config.classifierModel ? { model: config.classifierModel } : {}),
+        ...(model ? { model } : {}),
         temperature: 0.2,
         max_tokens: config.classifyMaxTokens,
         messages: [
@@ -149,7 +154,7 @@ Body: ${post.selftext?.slice(0, 2000) || "(no body / link post)"}`;
     if ((err as Error).name === "AbortError") {
       throw new Error(
         `Classification timed out after ${config.classifyTimeoutMs}ms ` +
-          `(gateway: ${config.llm.baseUrl}, model: ${config.classifierModel || "gateway-ranked"})`
+          `(endpoint: ${config.llm.baseUrl}, model: ${model || "endpoint default"})`
       );
     }
     throw err;
@@ -158,7 +163,11 @@ Body: ${post.selftext?.slice(0, 2000) || "(no body / link post)"}`;
   }
 
   if (!res.ok) {
-    throw new Error(`Classification request failed: ${res.status} ${await res.text()}`);
+    const body = await res.text();
+    throw new Error(
+      `Classification request failed: ${res.status} ${body.slice(0, 300)} ` +
+        `(model: ${model || "endpoint default"})`
+    );
   }
 
   const data = (await res.json()) as {
@@ -174,13 +183,40 @@ Body: ${post.selftext?.slice(0, 2000) || "(no body / link post)"}`;
   const toolCall = message?.tool_calls?.find((call) => call.function.name === "classify_post");
 
   if (toolCall) {
-    return JSON.parse(toolCall.function.arguments);
+    return JSON.parse(toolCall.function.arguments) as ClassificationResult;
   }
 
-  // Some NIM models ignore tool_choice under load; fall back to parsing JSON from content.
+  // Some models ignore tool_choice under load; fall back to parsing JSON from content.
   if (message?.content) {
     return extractJsonObject(message.content);
   }
 
   throw new Error("Classifier returned neither a tool call nor content");
+}
+
+// Try each configured model in order until one returns a verdict. Failover is
+// for infrastructure failures only — timeout, HTTP error, or output we cannot
+// parse. A successful verdict never falls through, so a "not worthy" answer
+// ends the loop just like a "worthy" one.
+export async function classifyPost(post: RedditPost): Promise<ClassificationResult> {
+  const attempts = config.classifierModels.length > 0 ? config.classifierModels : [""];
+  let lastError = "no classifier model configured";
+
+  for (const model of attempts) {
+    try {
+      return await classifyOnce(post, model);
+    } catch (err) {
+      lastError = (err as Error).message;
+      if (attempts.length > 1) {
+        log(`Classifier ${model} failed: ${lastError} — trying next model.`);
+      }
+    }
+  }
+
+  if (attempts.length > 1) {
+    throw new Error(
+      `All ${attempts.length} classifier models failed. Last error: ${lastError}`
+    );
+  }
+  throw new Error(lastError);
 }

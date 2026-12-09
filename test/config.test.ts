@@ -1,6 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { config, validateConfig, LISTINGS, TOP_TIMES, validated } from "../src/config";
+import { config, validateConfig, LISTINGS, TOP_TIMES, validated, modelList } from "../src/config";
+
+// Put an env var back exactly as it was, including "was it set at all?".
+function restore(name: string, value: string | undefined): void {
+  if (value === undefined) delete process.env[name];
+  else process.env[name] = value;
+}
 
 // --- URL interpolation guard ---
 // REDDIT_LISTING / REDDIT_TOP_TIME are pasted straight into the request URL,
@@ -39,6 +45,56 @@ test("config/subreddits.json parses into the expected shape", () => {
 test("default listing values are valid", () => {
   assert.ok(LISTINGS.includes(config.redditListing));
   assert.ok((TOP_TIMES as readonly string[]).includes(config.redditTopTime));
+});
+
+// --- classifier failover list ---
+
+test("CLASSIFIER_MODELS splits on commas and trims", () => {
+  const prev = { multi: process.env.CLASSIFIER_MODELS, single: process.env.CLASSIFIER_MODEL };
+  process.env.CLASSIFIER_MODELS = " alpha , beta ,,gamma ";
+  delete process.env.CLASSIFIER_MODEL;
+  try {
+    assert.deepEqual(modelList(), ["alpha", "beta", "gamma"]);
+  } finally {
+    restore("CLASSIFIER_MODELS", prev.multi);
+    restore("CLASSIFIER_MODEL", prev.single);
+  }
+});
+
+test("legacy CLASSIFIER_MODEL is pinned ahead of the list", () => {
+  const prev = { multi: process.env.CLASSIFIER_MODELS, single: process.env.CLASSIFIER_MODEL };
+  process.env.CLASSIFIER_MODELS = "beta,gamma";
+  process.env.CLASSIFIER_MODEL = "alpha";
+  try {
+    assert.deepEqual(modelList(), ["alpha", "beta", "gamma"]);
+  } finally {
+    restore("CLASSIFIER_MODELS", prev.multi);
+    restore("CLASSIFIER_MODEL", prev.single);
+  }
+});
+
+test("duplicates collapse so a model is never retried twice", () => {
+  const prev = { multi: process.env.CLASSIFIER_MODELS, single: process.env.CLASSIFIER_MODEL };
+  process.env.CLASSIFIER_MODELS = "alpha,beta,alpha";
+  delete process.env.CLASSIFIER_MODEL;
+  try {
+    assert.deepEqual(modelList(), ["alpha", "beta"]);
+  } finally {
+    restore("CLASSIFIER_MODELS", prev.multi);
+    restore("CLASSIFIER_MODEL", prev.single);
+  }
+});
+
+test("empty config yields an empty list (llm-gateway mode)", () => {
+  const prev = { multi: process.env.CLASSIFIER_MODELS, single: process.env.CLASSIFIER_MODEL };
+  delete process.env.CLASSIFIER_MODELS;
+  delete process.env.CLASSIFIER_MODEL;
+  try {
+    assert.deepEqual(modelList(), []);
+  } finally {
+    restore("CLASSIFIER_MODELS", prev.multi);
+    restore("CLASSIFIER_MODEL", prev.single);
+  }
 });
 
 // --- startup validation ---

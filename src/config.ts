@@ -47,6 +47,19 @@ export function validated<T extends string>(name: string, value: T, allowed: rea
   return value;
 }
 
+// CLASSIFIER_MODELS is a comma-separated priority list. The old singular
+// CLASSIFIER_MODEL is still honoured and pinned first, so existing .env files
+// keep working. An empty result means "send no model field" — the llm-gateway
+// mode, where the endpoint ranks its own project list.
+export function modelList(): string[] {
+  const single = optional("CLASSIFIER_MODEL", "");
+  const multi = optional("CLASSIFIER_MODELS", "")
+    .split(",")
+    .map((entry) => entry.trim())
+    .filter(Boolean);
+  return [...new Set([...(single ? [single] : []), ...multi])];
+}
+
 // Entries may be a bare string (inherits defaultIntervalHours) or an object
 // with its own intervalHours, so busy communities can be polled more often
 // than slow ones without a separate config file.
@@ -110,6 +123,14 @@ export const config = {
   // the poll rate — each subreddit has its own intervalHours.
   schedulerTickSeconds: Number(process.env.SCHEDULER_TICK_SECONDS ?? 60),
   postsPerPoll: Number(process.env.POSTS_PER_POLL ?? 25),
+  // Gap between subreddits inside one pass, jittered ±25% by the scheduler.
+  // The original 1000ms put all 35 requests inside ~35 seconds — that burst is
+  // what tripped Reddit's network-security block during setup.
+  subredditSpacingSeconds: Number(process.env.SUBREDDIT_SPACING_SECONDS ?? 20),
+  // Every nextDueAt starts at 0, so the first pass fires all 35 at once and a
+  // restart re-bursts the whole list. Spreading the initial due times over this
+  // many minutes makes restarts gentle. 0 restores the old all-at-once behaviour.
+  startupSpreadMinutes: Number(process.env.STARTUP_SPREAD_MINUTES ?? 20),
   // Which listing to poll: "new" (default), "hot", or "top".
   // "top" is scoped by redditTopTime (hour/day/week/month/year/all).
   // Validated by validateConfig(): this value is interpolated straight into a
@@ -124,9 +145,11 @@ export const config = {
     process.env.REDDIT_TOP_TIME ?? "day",
     TOP_TIMES
   ),
-  // Empty means "let the gateway rank the project's models". Setting one
-  // pins that model first and leaves the project list as its fallbacks.
-  classifierModel: optional("CLASSIFIER_MODEL", ""),
+  // Ordered fallback list, tried in turn until one returns a verdict. This
+  // replaces the failover llm-gateway used to provide: models retire (the
+  // original outage was meta/llama-3.1-8b-instruct hitting EOL and returning
+  // 410) and without a fallback one dead model takes the whole service down.
+  classifierModels: modelList(),
   classifyTimeoutMs: Number(process.env.CLASSIFY_TIMEOUT_MS ?? 30000),
   // Reasoning models emit chain-of-thought before the verdict; 300 truncated
   // them mid-thought and roughly a third of posts came back unparsable.
@@ -175,12 +198,18 @@ export function validateConfig(): void {
   for (const [name, raw] of [
     ["postsPerPoll", config.postsPerPoll],
     ["schedulerTickSeconds", config.schedulerTickSeconds],
+    ["subredditSpacingSeconds", config.subredditSpacingSeconds],
     ["retryOnErrorMinutes", config.retryOnErrorMinutes],
     ["stallAlertHours", config.stallAlertHours],
     ["consecutiveFailureLimit", config.consecutiveFailureLimit],
     ["systemAlertCooldownMinutes", config.systemAlertCooldownMinutes],
   ] as Array<[string, number]>) {
     if (!Number.isFinite(raw) || raw <= 0) problems.push(`${name}=${raw} (must be > 0)`);
+  }
+  // Unlike the others this one is legitimately allowed to be 0, which means
+  // "fire the first pass immediately" — the original behaviour.
+  if (!Number.isFinite(config.startupSpreadMinutes) || config.startupSpreadMinutes < 0) {
+    problems.push(`startupSpreadMinutes=${config.startupSpreadMinutes} (must be >= 0)`);
   }
   if (problems.length > 0) {
     throw new Error(`Invalid numeric config: ${problems.join(", ")}`);
