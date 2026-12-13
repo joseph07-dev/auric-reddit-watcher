@@ -2,8 +2,8 @@
 # tag must track the playwright version in package.json.
 FROM mcr.microsoft.com/playwright:v1.63.0-noble AS build
 WORKDIR /app
-COPY package.json ./
-RUN npm install
+COPY package.json package-lock.json ./
+RUN npm ci
 COPY tsconfig.json ./
 COPY src ./src
 RUN npm run build
@@ -19,8 +19,8 @@ RUN apt-get update \
     && apt-get install -y --no-install-recommends xvfb x11vnc x11-utils \
     && rm -rf /var/lib/apt/lists/*
 
-COPY package.json ./
-RUN npm install --omit=dev
+COPY package.json package-lock.json ./
+RUN npm ci --omit=dev
 COPY --from=build /app/dist ./dist
 COPY config ./config
 COPY entrypoint.sh ./

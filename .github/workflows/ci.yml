@@ -1,0 +1,41 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: npm
+
+      # Fails if package-lock.json has drifted from package.json — the same
+      # check the Dockerfile's `npm ci` depends on.
+      - name: Install (reproducible)
+        run: npm ci
+
+      - name: Typecheck src + tests
+        run: npm run typecheck
+
+      - name: Build
+        run: npm run build
+
+      - name: Test
+        run: npm test
+
+      # Guards the Dockerfile's assumption that the Playwright image tag tracks
+      # the playwright version in package.json. A mismatch builds fine and
+      # only fails at runtime when the browser cannot be found.
+      - name: Check Playwright version matches Docker image
+        run: |
+          PKG_VERSION=$(node -p "require('./package.json').dependencies.playwright")
+          IMAGE_TAG=$(grep -oP 'mcr\.microsoft\.com/playwright:v\K[0-9.]+' Dockerfile | head -n1)
+          echo "package.json=$PKG_VERSION image=$IMAGE_TAG"
+          test "$PKG_VERSION" = "$IMAGE_TAG"

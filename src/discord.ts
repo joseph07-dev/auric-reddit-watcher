@@ -39,3 +39,49 @@ export async function notifyLead(
     throw new Error(`Discord webhook failed: ${res.status} ${await res.text()}`);
   }
 }
+
+// Operational alert about the watcher itself (stalled / failing), as opposed
+// to a lead. Never throws: the caller is already in a failure path, and a
+// broken webhook — one of the things this reports — must not take down the
+// loop that is trying to report it.
+export async function notifySystem(message: string): Promise<void> {
+  try {
+    const res = await fetch(config.discordWebhookUrl, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({
+        content: `:warning: auric-reddit-watcher: ${message}`,
+        embeds: [
+          {
+            title: "Watcher needs attention",
+            description: message.slice(0, 2000),
+            color: 0xe74c3c,
+            timestamp: new Date().toISOString(),
+          },
+        ],
+      }),
+    });
+    if (!res.ok) {
+      console.log(
+        `[${new Date().toISOString()}] System alert failed: ${res.status} ${await res.text()}`
+      );
+    }
+  } catch (err) {
+    console.log(
+      `[${new Date().toISOString()}] System alert failed: ${(err as Error).message}`
+    );
+  }
+}
+
+// Startup dependency probe. Discord answers GET on a webhook URL with the
+// webhook's JSON without posting anything, so this validates the URL without
+// spamming the channel.
+export async function probeWebhook(): Promise<{ ok: boolean; detail: string }> {
+  try {
+    const res = await fetch(config.discordWebhookUrl);
+    if (res.ok) return { ok: true, detail: "webhook reachable" };
+    return { ok: false, detail: `HTTP ${res.status}` };
+  } catch (err) {
+    return { ok: false, detail: (err as Error).message };
+  }
+}

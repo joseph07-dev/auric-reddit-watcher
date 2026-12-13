@@ -79,6 +79,17 @@ cp .env.example .env
 
 Edit `config/subreddits.json` to change which subreddits are watched.
 
+> **Prerequisite:** `docker-compose.yml` attaches to an *external* network named `homelab` so this
+> container can reach `llm-gateway`. On a machine that does not already have it:
+>
+> ```
+> docker network create homelab
+> ```
+>
+> Without it `docker compose up` fails with `network homelab declared as external, but could not be
+> found`. The network is intentionally left external — creating it from this file would collide
+> with an existing `homelab` on the original host.
+
 ### 5. Log in to Reddit (once per deployment)
 
 The browser profile is a named Docker volume, so this survives restarts and rebuilds. On first
@@ -113,6 +124,79 @@ npm install
 npx playwright install chromium
 npm run dev
 ```
+
+## Preflight & failure alerting
+
+On startup the watcher probes every external dependency **before** doing any work and prints one
+line each:
+
+```
+Preflight:
+  PASS  Postgres     SELECT 1 ok
+  PASS  Discord      webhook reachable
+  PASS  llm-gateway  HTTP 200 from http://llm-gateway:8080/v1
+```
+
+If anything fails you get a `FAIL` line with the reason, plus a Discord alert — so "it stopped
+working" is answerable from the first ten lines of a log.
+
+- **Postgres failing is fatal** (nothing can be stored or deduped): the process exits and Docker's
+  restart policy gets a chance to recover a transient outage.
+- **Discord or llm-gateway failing is not fatal**: the poll loop keeps running, because gateway
+  failover is routine and a bad webhook must not stop lead collection.
+
+Once running, two guards watch for silent death. Both are inert while polls succeed:
+
+| Guard | Fires when | Action |
+| --- | --- | --- |
+| Stalled | no successful poll in `STALL_ALERT_HOURS` (12) | one Discord alert |
+| Failing | `CONSECUTIVE_FAILURE_LIMIT` (10) consecutive failed polls | one Discord alert |
+
+System alerts are rate-limited to once per `SYSTEM_ALERT_COOLDOWN_MINUTES` (360) so a broken
+webhook cannot flood the channel, and a failed alert is only logged — never thrown — so it cannot
+take down the loop trying to report it.
+
+Set `STALL_EXIT_AFTER_HOURS` to a positive number to make a stalled watcher `exit(1)` so Docker
+restarts it. It is `0` (disabled) by default: restarting does not fix a bad env var, and would
+just loop.
+
+## Reddit rate limiting & IP blocks
+
+Reddit refuses requests from an IP that bursts at it. Measured on 2026-12-09: a first pass of 35
+subreddits one second apart, plus a login probe every few seconds, escalated in under five minutes
+from `403` HTML, to Chrome navigation failures, to *"You've been blocked by network security"* on
+every endpoint — roughly **350 requests in 25 minutes**. The original loop made it worse by
+continuing down the list and retrying five minutes later.
+
+Three controls keep that from happening:
+
+| Control | Default | Effect |
+| --- | --- | --- |
+| `SUBREDDIT_SPACING_SECONDS` | 20 | gap between subreddits in one pass, jittered ±25% so the cadence is not machine-regular |
+| `STARTUP_SPREAD_MINUTES` | 20 | spreads the first pass instead of firing all 35 at once — a restart no longer re-bursts the list |
+| rejection pause | 10 → 20 → 40 → … → 6h | on `429`, *"whoa there"*, or the block page, the **entire pass stops** and every subreddit is rescheduled to the same instant |
+
+Exactly one Discord alert is sent per rejection (subject to `SYSTEM_ALERT_COOLDOWN_MINUTES`), and
+the streak resets on the first successful poll. Session probes run every 15s rather than every 5s —
+during setup that loop alone accounted for ~168 requests.
+
+Detection rules live in `src/redditLimits.ts` with no imports, so they are unit-tested without a
+browser, a database, or a network.
+
+## Development
+
+```
+npm ci            # reproducible install; fails if the lockfile has drifted
+npm run typecheck # tsc over src + test
+npm test          # node:test — no extra test framework
+npm run build
+```
+
+Tests cover the three things that decide whether a lead is ever created: verdict extraction from
+model output (`src/classify.ts`), env/config validation (`src/config.ts`), and Reddit's rejection
+responses plus the request-jitter maths (`src/redditLimits.ts`). CI runs all three commands plus a
+check that the Playwright version in `package.json` still matches the Docker image tag — a mismatch
+builds cleanly and only fails at runtime.
 
 ## Notes / tuning
 
