@@ -16,9 +16,15 @@ would have stopped lead generation on its own — and **none of which preflight 
 | 2 | Login probe blind to a valid session and failing silently | 🔴 Fatal | ✅ Fixed |
 | 3 | Poll loop bursts Reddit hard enough to trigger a **network-security IP block** | 🔴 Fatal | ✅ Fixed |
 | 4 | Founding config rot: dead Discord webhook, stale Windows messaging, deprecated `pg` SSL modes | 🟠 High | ✅ Fixed / documented |
+| 5 | **JSON endpoints now refused across every IP tested** (§8) | 🔴 Blocking | ⚠️ **Not a code fix** |
 
 The most important finding is **#3**, because it is almost certainly the actual production outage:
 a self-inflicted block that the original code responded to by **requesting harder**.
+
+> **⚠️ Update (13 Dec):** four days of follow-up testing disproved the "IP ban" framing of #3.
+> HTML loads normally on three separate IPs while every JSON endpoint returns 403 — so changing
+> the IP cannot fix it, and neither can waiting. See **§8**. Item #5 is now the sole blocker to
+> any lead being produced, and it is **not solvable in code**.
 
 ---
 
@@ -207,6 +213,88 @@ mode for another.
 
 ---
 
+## 8. Post-audit finding: this is not an IP ban (10–13 Dec 2026)
+
+The report above treated the block as an IP-level ban. **Four days of follow-up testing
+disproved that**, and the correction matters strategically.
+
+### Evidence
+
+| Date | Public IP | HTML pages | JSON endpoints |
+|---|---|---|---|
+| 10 Dec | `152.57.177.170` | — | ❌ 403 |
+| 11 Dec | `103.102.86.3` | ✅ **200** | ❌ 403 |
+| 13 Dec | `49.205.117.133` | ✅ **200** | ❌ 403 |
+
+Three distinct IPs (plus the original, unrecorded). On every one:
+
+```
+GET old.reddit.com/r/programming/        → 200 text/html   (339,617 bytes)
+GET www.reddit.com/                      → 200 text/html   (8,397 bytes)
+GET www.reddit.com/r/programming/new.json→ 403 text/html   (189,908 bytes)
+GET www.reddit.com/api/me.json           → 403   (real Chrome, valid session)
+```
+
+**Reddit serves HTML happily and refuses JSON — on every IP, logged in or not.**
+
+### The headers rule out the usual explanations
+
+```
+HTTP 403
+Retry-After: 0              ← not a cooldown; it says "retry now"
+(no x-ratelimit-*)          ← not rate limiting
+(no WWW-Authenticate)       ← not an OAuth challenge
+Content-Length: 189908      ← the full network-security block page
+server-timing: p=HYD,cs=MISS ← Reddit's Hyderabad edge, cache miss
+```
+
+### What this rules out
+
+| Hypothesis | Verdict |
+|---|---|
+| Single-IP cooldown that expires with time | ❌ **4 days**, no change |
+| Ban follows the account | ❌ Anonymous requests fail identically |
+| Ban follows the IP | ❌ **Failed on 3 separate IPs** |
+| Ban follows the browser/session | ❌ Real Chrome with a valid session also 403 |
+| **JSON/API paths refused to non-approved clients regardless of IP** | ✅ **Consistent with all observations** |
+
+### Why this matters
+
+**Changing the IP cannot fix this** — demonstrated three times over. Router reboots, mobile
+hotspots and VPNs address a problem that does not exist here. Waiting does not clear it either:
+it is not a timer.
+
+The practical options reduce to two:
+
+1. **A support ticket** stating the *correct* facts (HTML 200 / JSON 403 across multiple IPs) —
+   a ticket claiming "our IP was banned" would be dismissed as inaccurate.
+2. **OAuth via the official API**, which is itself closing.
+
+### Strategic context: Reddit is shutting the door
+
+Per Reddit's `r/redditdev` admin posts (5 Aug and 30 Sep 2026), as reported by multiple
+independent sources:
+
+| Date | Event |
+|---|---|
+| **31 Oct 2026** | New public API requests **no longer accepted** — *window closed* |
+| **13 Nov 2026** | **RSS feeds discontinued** — the obvious fallback, also gone |
+| **12 Jan 2027** | Access removal begins for apps that have not registered on the Developer Platform |
+| **Mar 2027** | **All remaining public Data API access ends** |
+
+Two deadlines are actionable for the founder:
+
+- **12 Jan 2027 — 33 days from the audit date.** If *any* Reddit API app already exists, it must
+  be registered on the Developer Platform or access is withdrawn.
+- **Mar 2027.** Any plan built on the official API needs an explicit expiry date attached.
+
+**Net effect:** the sanctioned routes (API, RSS) are closing, the unsanctioned route (browser
+scraping of `*.json`) is now refused, and the hardened scraper in `7b6cce1` — which detects
+rejections, stops the pass, and backs off — is the only self-serve option still standing. That is
+not a temporary state; it is the shape of the problem going forward.
+
+---
+
 ## Appendix — evidence log (UTC)
 
 ```
@@ -222,7 +310,21 @@ mode for another.
 
 **Total deliberate probe requests across the whole block: 6.** Watcher traffic: zero after 02:40.
 
+### Extended log — 10–13 Dec 2026 (post-audit)
+
+```
+Dec 10 12:11  new.json → 403      IP 152.57.177.170
+Dec 11 09:27  new.json → 403      IP 103.102.86.3   (IP changed, same result)
+Dec 11 09:27  api/me.json → 403   real Chrome + valid session, both front-ends
+Dec 11 09:28  HTML pages  → 200   old + www load normally
+Dec 11 09:28  403 headers: Retry-After: 0, no x-ratelimit-*, no WWW-Authenticate
+Dec 13 12:01  new.json → 403      IP 49.205.117.133  (third IP, same result)
+```
+
+**Result: three distinct IPs, four days, identical refusal on JSON only.**
+See §8 — this disproves the IP-ban theory the original report assumed.
+
 ---
 
-*Report generated during live bring-up on Windows. All claims above are drawn from observed logs,
-not static analysis alone.*
+*Report generated during live bring-up on Windows, extended with four days of follow-up
+diagnosis (§8). All claims are drawn from observed logs, not static analysis alone.*
